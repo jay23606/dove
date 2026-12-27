@@ -53,7 +53,7 @@ use crate::guards::{engine::Guards, matcher::StreamScan};
 use crate::{
     approval::{ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
     flow::{
-        FlowRun, McpAllow, NodePath, RunMode,
+        FlowRun, McpAllow, NodePath, RunMode, SeatHandle,
         budget::{TaskBudget, usd},
     },
     mcp::{McpChange, McpStatus, deferred::McpSnapshot},
@@ -255,6 +255,8 @@ pub(crate) struct ChildSetup {
     /// The flow run it belongs to: charged with its spend, it waits while
     /// the run's budget is paused.
     pub flow_run: Option<Arc<FlowRun>>,
+    /// Handle to its held flow seat, yielded while parked in blocking waits.
+    pub seat: Option<SeatHandle>,
     /// Its node's budget per task (USD).
     pub budget_per_task: Option<f64>,
     /// A Team lead: the lead's orchestration guidance and `flockThinking`.
@@ -740,6 +742,8 @@ pub(crate) struct Agent {
     /// The Flock flow run this agent belongs to: the entry agent's current
     /// run, a copy's run (its spawner and budget checks read it).
     flow_run: Option<Arc<crate::flow::FlowRun>>,
+    /// Handle to this agent's held flow seat (for subagents in a flow run).
+    seat: Option<SeatHandle>,
     /// A Flock flow switch asked for while a turn or run went (`Command::SetFlow`),
     /// installed as soon as it finishes (before any waiting follow-up or trigger).
     pending_flow: Option<FlowChoice>,
@@ -896,6 +900,7 @@ impl Agent {
             reviver: None,
             held: None,
             flow_run: None,
+            seat: None,
             pending_flow: None,
             queued_fires: VecDeque::new(),
             guards: guarding::no_guards(shared.agent_dir.clone()),
@@ -935,7 +940,7 @@ impl Agent {
             return;
         }
         if let Some(flock) = &self.flock {
-            tools.extend(flock_tools(flock));
+            tools.extend(flock_tools(flock, self.seat.clone()));
             // A user's flow names its entry agent as its node's copies would be.
             let alias = agent.filter(|_| !compiled.is_builtin()).map(|agent| default_name(&agent.def.name, 0));
             flock.set_flow(node.clone(), alias, compiled.talk.clone());
@@ -991,7 +996,7 @@ impl Agent {
             flock.connect(Arc::new(move || {
                 let _ = ping.send(Inbox::Flock);
             }));
-            local_tools.extend(flock_tools(flock));
+            local_tools.extend(flock_tools(flock, setup.seat.clone()));
         }
         let run_ctx = Arc::new(RunCtx {
             cwd: setup.cwd.clone(),
@@ -1099,6 +1104,7 @@ impl Agent {
             agent_name: Some(setup.name),
             session_of: Some(setup.session),
             flow_run: setup.flow_run,
+            seat: setup.seat,
             pending_flow: None,
             queued_fires: VecDeque::new(),
             guards: guarding::no_guards(agent_dir),
@@ -4703,6 +4709,7 @@ impl Agent {
             calls: Arc::default(),
             node: self.node.clone(),
             run: self.flow_run.clone(),
+            seat: self.seat.clone(),
             static_block: self.system.first().cloned(),
             review_asked: self.review_asked,
             solo_asked: self.solo_asked,
@@ -4797,6 +4804,12 @@ impl Agent {
         }
         // The calls have run: what they didn't adopt goes.
         self.settle_early();
+        if let Some(seat) = &self.seat
+            && !self.abort.is_aborted()
+            && !self.cut_off()
+        {
+            seat.ensure_held(&self.abort);
+        }
         batch
             .calls
             .into_iter()
